@@ -215,6 +215,8 @@ impl Renderer {
             atlas,
             uber,
             lcd: variant::Lcd::Unbuilt,
+            #[cfg(not(target_arch = "wasm32"))]
+            lcd_draining: Default::default(),
             pinned: None,
             pinned_extra: Vec::new(),
             pinned_building: variant::PinnedState::default(),
@@ -229,6 +231,8 @@ impl Renderer {
             image_batches: Vec::new(),
             instances,
             compact_glyphs: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            compact_glyph_draining: Default::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             compact_glyphs_enabled: true,
             count: 0,
@@ -399,7 +403,14 @@ impl Renderer {
             }
         }
         #[cfg(feature = "media")]
-        if let Some(s) = &mut self.surfaces { s.add_format(device, format); }
+        if let Some(s) = &mut self.surfaces {
+            #[cfg(any(test, feature = "test-hooks"))]
+            if s.add_format(device, format) {
+                self.uploads.surface_format_compiles += 1;
+            }
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            s.ensure_format(device, format);
+        }
     }
 
     fn ensure_extra_pipeline(
@@ -512,7 +523,7 @@ impl Renderer {
         self.format = format;
         self.ground = None;
         self.invalidate_damage();
-        self.lcd = variant::Lcd::Unbuilt;
+        self.reset_lcd();
         match self.pinned_extra.iter().position(|(f, _)| *f == format) {
             Some(i) => {
                 self.pinned_building.cancel_active();

@@ -13,6 +13,7 @@ use rune_staging::Staging;
 use super::*;
 
 pub mod block_hash;
+mod compressed;
 pub mod image_fast;
 pub mod images;
 pub mod occlude;
@@ -451,6 +452,9 @@ impl Renderer {
             self.uploads.atlas_resets = atlas.resets();
             self.uploads.atlas_external_rows.clear();
         }
+        // Flush pending CPU-only masks (`COVERAGE_LCD_BGR`) into their atlas pages strictly before
+        // glyph atlas page uploads so touched pages are dirty and reach the GPU on this frame.
+        atlas.flush_cpu_only_fills();
         let (mut atlas_mutated, mut glyph_dropped_or_replaced, mut atlas_changed) =
             self.adopt_windfoil_for_atlas(device, atlas);
         // The first page's texture grows with what its shelves hold and its pending explicit rows.
@@ -592,7 +596,6 @@ impl Renderer {
             }
             atlas_mutated |= wrote;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         self.sync_atlas_used_rows(atlas);
         if !retain_cpu {
             atlas.release_cpu_pages();

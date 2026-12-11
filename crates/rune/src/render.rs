@@ -84,6 +84,8 @@ mod draw_triangle_pinned_tests;
 #[cfg(test)]
 mod external_gpu_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod block_image_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod image_p3_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod image_plain_view_tests;
@@ -117,7 +119,7 @@ pub use device::{
     set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use device::{cancel_prewarm, reopen_prewarm, shutdown_prewarm};
+pub(crate) use device::{cancel_prewarm, prewarm_gpu_for, reopen_prewarm, shutdown_prewarm};
 #[cfg(target_os = "linux")]
 pub(crate) use device::set_linux_display_handle;
 pub(crate) use device::{choose_gpu_backend, discard_prewarm};
@@ -148,6 +150,8 @@ pub use rune_render::CLIP_WGSL;
 pub(crate) use rune_render::CONTINUOUS_K;
 #[doc(hidden)]
 pub use rune_render::DXBC_PINNED_KINDS;
+#[doc(hidden)]
+pub use rune_render::variant::{DXBC_PINNED, pinned_spec_wgsl_blake3};
 pub use rune_render::ELEMENT_SHADER_PRELUDE_WGSL;
 pub use rune_render::EffectBackdropHook;
 pub use rune_render::EffectHook;
@@ -193,6 +197,9 @@ pub use rune_render::precompiled_misses;
 pub(crate) use rune_render::report_pinned;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
+pub use rune_render::draw::compact_glyph::glyph_compact_abi_hash;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
 pub use rune_render::uber_shader_identity;
 #[cfg(target_os = "android")]
 pub(crate) use rune_render::validate_vulkan_cache_dir;
@@ -218,8 +225,8 @@ pub use rune_render::{
 };
 #[allow(unused_imports)]
 pub(crate) use rune_render::{
-    BACKDROP_FILTER_PARAM, BackdropCompositeUniform, ElementShaderDraw, ElementShaderTexture, Globals, INSTANCE_WORDS, KeptDraw, LAYER_MASK_PARAM, MAX_SHADER_TEXTURES,
-    LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerMaskDraw,
+    BACKDROP_FILTER_PARAM, BackdropCompositeUniform, DropShadowEntry, ElementShaderDraw, ElementShaderTexture, Globals, INSTANCE_WORDS, KeptDraw, LAYER_DROP_SHADOW_PARAM, LAYER_FADE_STOPS_PARAM, LAYER_MASK_PARAM, MAX_DROP_SHADOWS, MAX_SHADER_TEXTURES,
+    LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerDropShadowDraw, LayerMaskDraw,
     LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerTransform, MAX_CACHE_DIM, MAX_RECTS,
     MIN_SCROLL_FADE_BLUR_PX, STOP_FADE_BIAS, ScrollFadeBlurEdge, ScrollFadeExemptRange,
     ShaderError, UploadPrefixProof, affine_bounds, can_tile_cache_bounds, effect_mark, end_layer,

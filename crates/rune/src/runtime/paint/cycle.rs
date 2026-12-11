@@ -35,6 +35,9 @@ pub(in crate::runtime) struct CyclePaint {
     pub(in crate::runtime::paint) icons: Vec<IconSlot>,
     track_slots: Vec<fast::OpacityTrackSlot>,
     scrolls: Vec<scroll::ScrollSlot>,
+    scroll_base_inh_clips_len: usize,
+    scroll_base_inh_cold_len: usize,
+    scroll_base_sticky_frames_len: usize,
     pub(in crate::runtime::paint) caret_pulse: Option<CaretPulseSlot>,
     /// Precomputed at slot record time: true if any recorded `El::cycle` slot (or its descendants)
     /// carries a `key` or `trace_name`, so `loop_step` avoids per-step tree scans with `Rewind`.
@@ -42,6 +45,9 @@ pub(in crate::runtime) struct CyclePaint {
     /// True if any keyed `El::cycle` slot (or keyed descendant) has a non-unit opacity factor
     /// (`opacity_scale != 1.0`), so active `Rewind` falls back to avoid 1-ULP quantization drift.
     pub(super) has_inexact_rewind_cycle: bool,
+    /// True if a step spliced a passive `El::shape_with_rev` revision in place: the instances keep
+    /// the last paint's indices, but a retained texture still holds the old revision's pixels.
+    pub(super) shape_spliced: bool,
     pub(super) rewind_changed: Vec<usize>,
     pub(super) rewind_deltas: Vec<(u64, crate::rewind::Q, bool)>,
     mixed: bool,
@@ -123,7 +129,7 @@ pub(super) struct OpenCycle {
     icon_start: usize,
     surface_start: usize,
     material_start: usize,
-    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, backdrop_filter_start: usize,
+    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, drop_shadow_start: usize, backdrop_filter_start: usize,
     rect: [f32; 4],
     disqualified: Option<&'static str>,
 }
@@ -422,6 +428,12 @@ impl CyclePaint {
         }
     }
 
+    #[inline]
+    pub(in crate::runtime::paint) fn retained_bytes(&self) -> usize {
+        self.scrolls.capacity().saturating_mul(std::mem::size_of::<scroll::ScrollSlot>())
+            + self.scrolls.iter().map(scroll::ScrollSlot::retained_bytes).sum::<usize>()
+    }
+
     pub(in crate::runtime) fn rest(&mut self) {
         use crate::runtime::rest::shrink_vec;
         shrink_vec(&mut self.drawn_loops, 32);
@@ -462,6 +474,9 @@ impl CyclePaint {
         self.icons.clear();
         self.track_slots.clear();
         self.scrolls.clear();
+        self.scroll_base_inh_clips_len = 0;
+        self.scroll_base_inh_cold_len = 0;
+        self.scroll_base_sticky_frames_len = 0;
         self.caret_pulse = None;
         self.open = None;
         self.open_cycle = None;
@@ -470,6 +485,7 @@ impl CyclePaint {
         self.opened = (usize::MAX, 0);
         self.has_keyed_cycle = false;
         self.has_inexact_rewind_cycle = false;
+        self.shape_spliced = false;
         self.rewind_changed.clear();
         self.rewind_deltas.clear();
         self.mixed = false;

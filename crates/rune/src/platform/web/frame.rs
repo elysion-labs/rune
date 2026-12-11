@@ -230,7 +230,8 @@ impl FrameHost for WebFrameHost<'_> {
         } else {
             let compositing = self.r.app.compositor_animating(); self.r.app.clock_advance(&mut self.r.clock, now, compositing)
         };
-        let animating = animating || self.r.in_canvas.step(dt);
+        let in_canvas_animating = self.r.in_canvas.step(dt);
+        let animating = animating || in_canvas_animating;
         StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
     }
 
@@ -717,7 +718,7 @@ impl Browser {
         if handover_completed {
             self.arm_lose_gpu_harness();
         }
-        if self.start == Start::CpuFirst {
+        if self.start.is_cpu_first() {
             if let Some(at) = cpu_needs_gpu_at {
                 self.on_cpu_needs_gpu(at);
             } else if let Some(at) = first_presented_at {

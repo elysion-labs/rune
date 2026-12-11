@@ -12,9 +12,11 @@
 //! binds the dynamic `4 KiB` uniform style block — requiring zero vertex-stage storage buffers
 //! and fitting 4x under WebGL2 / GLES 3.0's 16 KiB `MAX_UNIFORM_BLOCK_SIZE` floor.
 
+pub mod build;
 pub mod gpu;
 pub mod pipeline;
 mod plan;
+mod prepare;
 #[cfg(test)]
 mod tests;
 
@@ -27,9 +29,10 @@ use super::classify::{
 };
 use crate::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
 
-pub use gpu::{
-    CompactGlyphGpu, CompactGlyphState, CompactGpuSync, CompactSyncEffect, CompactSyncEvent,
-};
+#[cfg(not(target_arch = "wasm32"))]
+pub use build::{CompactGlyphBuilding, WorkerDrain};
+pub use build::{CompactGlyphState, CompactLifecycleEffect, CompactLifecycleEvent};
+pub use gpu::{CompactGlyphGpu, CompactGpuSync, CompactSyncEffect, CompactSyncEvent};
 pub use pipeline::supports_compact_glyphs;
 pub use plan::CompactGlyphPlan;
 
@@ -43,7 +46,6 @@ pub const MIN_COMPACT_GLYPH_RUN: usize = 8;
 pub const COMPACT_STYLE_BLOCK_BYTES: u64 = (COMPACT_MAX_STYLES as u64) * COMPACT_STYLE_ENTRY_BYTES;
 
 /// Minimum byte floor when shrinking `CompactGlyphGpu::vertex_buffer` (256 glyphs = 6 KiB).
-#[cfg(not(target_arch = "wasm32"))]
 pub const COMPACT_GLYPH_BUFFER_MIN_BYTES: u64 = 256 * COMPACT_GLYPH_BYTES;
 
 const KIND_GLYPH_BITS: u32 = KIND_GLYPH.to_bits();
@@ -132,6 +134,35 @@ pub const fn compact_glyph_vertex_layout() -> wgpu::VertexBufferLayout<'static> 
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &COMPACT_GLYPH_VERTEX_ATTRS,
     }
+}
+
+/// Group 1 bind-group layout entry for `glyph_compact.wgsl`'s dynamic `4 KiB` style uniform block.
+pub const fn compact_glyph_style_bind_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    [wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: std::num::NonZeroU64::new(COMPACT_STYLE_BLOCK_BYTES),
+        },
+        count: None,
+    }]
+}
+
+/// Pipeline ABI hash for the `24 B` compact gray-glyph pass (`glyph_compact.wgsl`) under
+/// Windfoil: group 0 Windfoil bindings + group 1 dynamic style-block binding + `24 B`
+/// `CompactGlyphInstance` vertex layout + `uber_primitive()`.
+#[cfg(any(any(test, feature = "test-hooks"), target_os = "windows"))]
+pub const fn glyph_compact_abi_hash() -> u64 {
+    let group0 = crate::variant::windfoil_bind_entries();
+    let group1 = compact_glyph_style_bind_entries();
+    crate::metallib::multi_group_descriptor_hash(
+        &[group0.as_slice(), group1.as_slice()],
+        &compact_glyph_vertex_layout(),
+        crate::metallib::uber_primitive(),
+        0,
+    )
 }
 
 const _: () = {
@@ -326,6 +357,70 @@ pub(crate) fn can_bypass_compact_for_shadow_spans(
         }
     }
     true
+}
+
+/// Minimum dirty wide span length (in instances) before fragmented wide writes around
+/// compact glyph runs coalesce into a single contiguous `Staging::write_buffer`.
+pub const WIDE_COALESCE_MIN_SPAN: usize = 512;
+
+/// Minimum intersecting skipped compact runs and resulting wide sub-write fragments inside a
+/// large dirty span before coalescing into a single contiguous wide write.
+pub const WIDE_COALESCE_MIN_HOLES: usize = 4;
+
+/// Maximum skipped compact-glyph slots allowed to be redundantly written inside a coalesced wide
+/// dirty span (`256 * 128 B = 32 KiB`), further capped to 25% of `span.len()`.
+pub const WIDE_COALESCE_MAX_SKIPPED: usize = 256;
+
+/// Returns `true` when `span` is large (`>= WIDE_COALESCE_MIN_SPAN`), sorted disjoint `excluded`
+/// ranges intersect it at least [`WIDE_COALESCE_MIN_HOLES`] times while splitting it into at least
+/// [`WIDE_COALESCE_MIN_HOLES`] non-empty wide fragments, and the total redundant wide slots
+/// covered by `excluded` inside `span` stay within both [`WIDE_COALESCE_MAX_SKIPPED`] (`32 KiB`)
+/// and 25% of `span.len()`.
+///
+/// Stops early with `false` as soon as skipped slots exceed the waste cap. Adjacent excluded runs
+/// or glyph-heavy spans fail the waste/fragment caps and stay on [`for_each_excluding`].
+#[inline]
+pub fn should_coalesce_wide_span(span: &Range<usize>, excluded: &[Range<u32>]) -> bool {
+    let span_len = span.len();
+    if span_len < WIDE_COALESCE_MIN_SPAN || excluded.len() < WIDE_COALESCE_MIN_HOLES {
+        return false;
+    }
+    let Ok(start_u32) = u32::try_from(span.start) else {
+        return false;
+    };
+    let max_skipped = WIDE_COALESCE_MAX_SKIPPED.min(span_len / 4);
+    let mut idx = excluded.partition_point(|r| r.end <= start_u32);
+    let mut cursor = span.start;
+    let mut holes = 0usize;
+    let mut fragments = 0usize;
+    let mut skipped_instances = 0usize;
+    while let Some(ex) = excluded.get(idx)
+        && (ex.start as usize) < span.end
+    {
+        let ex_start = ex.start as usize;
+        let ex_end = ex.end as usize;
+        idx += 1;
+        if ex_start >= ex_end {
+            continue;
+        }
+        let clamped_start = ex_start.max(cursor);
+        let clamped_end = ex_end.min(span.end);
+        if clamped_start > cursor {
+            fragments += 1;
+        }
+        if clamped_end > clamped_start {
+            holes += 1;
+            skipped_instances += clamped_end - clamped_start;
+            if skipped_instances > max_skipped {
+                return false;
+            }
+            cursor = clamped_end;
+        }
+    }
+    if cursor < span.end {
+        fragments += 1;
+    }
+    holes >= WIDE_COALESCE_MIN_HOLES && fragments >= WIDE_COALESCE_MIN_HOLES
 }
 
 /// Emits every non-excluded subrange of `range` against sorted, disjoint `excluded` ranges.

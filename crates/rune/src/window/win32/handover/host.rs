@@ -33,7 +33,9 @@ impl Host {
                     }
                 }
             }
-            IdleHandover::Start { defer_software } => self.start_gpu_with(true, false, defer_software, false),
+            IdleHandover::Start { defer_software, direct_warp_hwnd } => {
+                self.start_gpu_with(true, false, defer_software, direct_warp_hwnd)
+            }
         }
     }
 
@@ -127,7 +129,7 @@ impl Host {
     /// Starts making the GPU for this window on a thread (`below`: at below-normal priority, as
     /// after the first frame; a frame that needs the GPU makes it at normal priority with
     /// `urgent = true` and `defer_software = false`).
-    fn start_gpu_with(&mut self, below: bool, urgent: bool, defer_software: bool, from_software_deferred: bool) {
+    fn start_gpu_with(&mut self, below: bool, urgent: bool, defer_software: bool, direct_warp_hwnd: bool) {
         if self.poll_gpu_loss() { return; }
         let Some(w) = self.win.as_mut() else { return };
         let SurfaceMode::Cpu { job, .. } = &mut w.native.mode else { return };
@@ -150,7 +152,7 @@ impl Host {
         let hwnd = hwnd as isize;
         let spawned = std::thread::Builder::new().name("rune-gpu-window".into()).spawn(move || {
             if below { lower_priority(); }
-            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, wide_color_blend, vsync, features, &instances, defer_software, from_software_deferred));
+            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, wide_color_blend, vsync, features, &instances, defer_software, direct_warp_hwnd));
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
             handle.send(WakeEvent::GpuReady);
         });
@@ -228,7 +230,7 @@ impl Host {
             }
         }
         if renderer.srgb_blend() != self.app.rt().srgb_blend() {
-            if !reblend_core(&surface, &gpu, &mut config, &mut renderer, &mut w.alpha, self.app.rt_mut(), Some(&mut self.meter)) {
+            if !reblend_core(&surface, &gpu, &mut config, &mut renderer, &mut w.alpha, self.app.rt_mut(), &mut self.wide_color_depth, Some(&mut self.meter)) {
                 w.alpha = None;
                 drop((surface, renderer, gpu));
                 drop(handover);
@@ -302,7 +304,10 @@ impl Host {
         // warm worker, and while the GPU finishes that frame nothing is prepared: a frame it is
         // slow to finish would read to the worker as a window at rest.
         if !matches!(w.native.mode, SurfaceMode::HandingOver { .. }) {
-            renderer.set_prewarm_effects(self.prewarm_effects);
+            renderer.set_prewarm_effects(crate::window::surface::setup::host_prewarm_effects(
+                self.prewarm_effects,
+                gpu.adapter.get_info().device_type,
+            ));
             renderer.set_prewarm_shaders(self.prewarm_shaders.iter().cloned());
         }
         self.recover_wake.bind(self.life.shown(), &self.terminal_loss, &gpu);
@@ -318,7 +323,7 @@ impl Host {
         if !matches!(l.native.mode, SurfaceMode::HandingOver { paused: false, .. }) { return; }
         if renderer.srgb_blend() != self.app.rt().srgb_blend() {
             let Some(surface) = l.surface.as_ref() else { return };
-            let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.app.rt_mut(), Some(&mut self.meter));
+            let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.app.rt_mut(), &mut self.wide_color_depth, Some(&mut self.meter));
             if ok { l.bump_swap_generation(); }
             if ok && is_wide_color_config(&l.config) {
                 self.wide_color_blend = if self.app.rt().srgb_blend() { crate::WideColorBlend::Srgb } else { crate::WideColorBlend::Linear };
@@ -385,6 +390,7 @@ impl Host {
             renderer.set_layer_masks(rt.layer_masks());
             renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
             renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+            renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
             renderer.set_backdrop_filters(rt.backdrop_filters());
             renderer.prepare_ui_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
             renderer.draw(&mut enc, &view, rt.clear_color());
@@ -470,7 +476,10 @@ impl Host {
                 crate::marks::mark("gpu.window.handed");
                 // The window is the GPU's: its effects are named now (`gpu_ready`), and the warm
                 // worker starts its rest from here.
-                renderer.set_prewarm_effects(self.prewarm_effects);
+                renderer.set_prewarm_effects(crate::window::surface::setup::host_prewarm_effects(
+                    self.prewarm_effects,
+                    gpu.adapter.get_info().device_type,
+                ));
                 renderer.set_prewarm_shaders(self.prewarm_shaders.iter().cloned());
                 renderer.warm_effects(&gpu.device);
                 crate::platform::win32::unidle_d3d_threads_soon();

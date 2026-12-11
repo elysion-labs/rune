@@ -114,6 +114,7 @@ impl RuntimeCore {
                 st.spring = None;
                 st.x.motion = XMotion::Rest;
             }
+            self.paint.pixel_snap.snap_rigid(id);
             let viewport = self.tree.nodes[i].path.as_str();
             self.scroll.requests.step(requests::Event::Stop { viewport });
         }
@@ -285,6 +286,9 @@ impl RuntimeCore {
                 }
             }
             self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps, &mut hand_moved);
+        }
+        for &(id, _, _, _, _) in &jumps {
+            self.paint.pixel_snap.snap_rigid(id);
         }
         // Run after entering ScrollMode::Glide / XMotion::Glide so release_hover_hold sees
         // layout_moving() == true and releases hover through the glide, matching wheel_notch.
@@ -524,9 +528,18 @@ impl ScrollState {
     pub(in crate::runtime) fn laid(&self) -> Option<f64> { self.mode.hand().laid }
 
     /// The growth stack's layout end while a pinned viewport waits out the last half-point of a
-    /// collapse tail (not while rows stand or grow further past `end`).
-    pub(in crate::runtime) fn collapse_tail_end(&self, laid: Option<f64>) -> Option<f64> {
-        laid.filter(|&end| self.offset <= end + 1e-6 && self.max <= end + 0.5)
+    /// collapse tail approached from above (never while rows grow or `offset` climbs from below `end`).
+    pub(in crate::runtime) fn collapse_tail_end(
+        &self,
+        laid: Option<f64>,
+        stack_growing: bool,
+    ) -> Option<f64> {
+        if stack_growing {
+            return None;
+        }
+        laid.filter(|&end| {
+            self.offset >= end - 1e-6 && self.offset <= end + 1e-6 && self.max <= end + 0.5
+        })
     }
 
     /// A hand or an app put the offset where it is.

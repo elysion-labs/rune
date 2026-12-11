@@ -10,7 +10,7 @@ use super::super::*;
 impl RuntimeCore {
     pub(super) fn snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) {
         let primitives::NodePaint {
-            i, s, now, pinh, pcold, r, r_exact, raw_edges, shape: (snaps, _, shape_size),
+            i, s, now, pinh, pinh_clip, pcold, r, r_exact, raw_edges, shape: (snaps, _, shape_size),
             radii, w, h, sc, o, effective_opacity, m, clip, hit_clip,
             vp, pressed, press_to, loop_value, effect_emitted, cover, scale_motion,
             scale_lands_at_one, snap_rest, default_ring, turn_index, direct_shape_turn,
@@ -114,8 +114,8 @@ impl RuntimeCore {
                 }
             }
             c.a > 0.0
-        }) || (!focus_flat && self.motion.retreating_shadows_of(node_id).iter().any(|&(slot, sh)| {
-            self.color(node_id, P_SHADOWS[slot as usize], sh.color).a > 0.0
+        }) || (!focus_flat && self.motion.retreating_shadows_of(node_id).iter().any(|rs| {
+            self.color(node_id, P_SHADOWS[rs.slot as usize], rs.shadow.color).a > 0.0
         }));
         let slant = self.tree.nodes[i].vis.slant;
         if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
@@ -185,7 +185,9 @@ impl RuntimeCore {
             }
             #[cfg(feature = "media")]
             if let Some((surface, _)) = &self.tree.nodes[i].vis.surface {
-                if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker()) {
+                let drawn_px = primitives::drawn_pixel_size(w, h);
+                if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker(), drawn_px) {
+                    self.paint.add_video_decode_ms(pulled.decode.as_secs_f64() * 1000.0);
                     let wait = pulled
                         .due
                         .map(|due| due.saturating_duration_since(crate::time::now()).as_secs_f64());
@@ -377,9 +379,10 @@ impl RuntimeCore {
             let eo = sr.exact_off(steady);
             [eo[0] + contain_shift[0], eo[1] + contain_shift[1]]
         } else if snaps && !snap_disabled && moving_to_one {
+            let eff_shift = pixel_snap::rigid_shift_px(rigid, pcold.rigid_corr, pcold.rigid_gliding);
             let rigid_shift: [f32; 2] = core::array::from_fn(|a| {
                 let (rg, st) = (rigid[a], steady[a]);
-                ((rg + 0.5).floor() - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
+                (eff_shift[a] - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
             });
             core::array::from_fn(|a| {
                 let q = pixel_snap::quantize_px(r_exact[a] - rigid[a]) + rigid[a];
@@ -457,7 +460,7 @@ impl RuntimeCore {
         if self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.web_image.is_some()) {
             let web_inset = if border_visible { padding_px } else { [0.0; 4] };
             self.record_web_image(
-                i, r, radii, web_inset, effective_opacity, pinh.clip, content_clip, turn_index,
+                i, r, radii, web_inset, effective_opacity, pinh_clip, content_clip, turn_index,
             );
             self.paint.snapshot_warn("web_image", key_arc.as_deref());
         }

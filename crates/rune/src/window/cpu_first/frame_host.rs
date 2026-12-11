@@ -115,14 +115,14 @@ impl CpuPresentPlan {
     }
 
     /// Whether this frame changed zero pixels.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub(in crate::window) fn is_empty(&self) -> bool {
         self.present_rects.is_empty()
     }
 
     /// Clears the scroll-copy blit hint when a post-paint hook (such as rounded CSD corner
     /// clearing) alters pixels outside the painter's tile model, preserving `present_rects`.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub(in crate::window) fn clear_scroll_blit(&mut self) {
         self.blit = None;
         self.uploads.clear();
@@ -577,7 +577,8 @@ pub(in crate::window) fn backoff_to_refresh(win: &mut Win) {
 /// Initial window-scoped [`RenderTier`](crate::RenderTier) when opening a window on
 /// `CpuPainter`: settled [`RenderTier::SoftwareCpu`](crate::RenderTier::SoftwareCpu) when no
 /// background GPU handover will run (`!handover_possible`, `CpuFirst::Only`, or permanent GPU
-/// startup failure), and `None` (pending) while `CpuFirst::Auto` awaits its idle handover probe.
+/// startup failure), and `None` (pending) while `CpuFirst::Auto` or `CpuFirst::Gpu` awaits its
+/// background GPU handover.
 #[inline]
 pub(in crate::window) const fn initial_cpu_render_tier(
     mode: crate::CpuFirst,
@@ -687,6 +688,7 @@ pub(in crate::window) fn install_cpu_win(
         #[cfg(target_os = "windows")]
         covered_draw: CoveredDraw::Current,
         redraw: std::cell::Cell::new(Redraw::Idle),
+        display_hz: std::cell::Cell::default(),
     });
 }
 

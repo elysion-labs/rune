@@ -2,16 +2,13 @@
 
 mod hazards;
 mod residency;
-#[cfg(not(target_arch = "wasm32"))]
 mod spare;
 
 use super::plan::Disposition;
 use super::*;
-#[cfg(not(target_arch = "wasm32"))]
 pub use spare::{SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_BYTES, WARM_SPARE_TARGETS, warm_spare_bytes};
 
 /// Drawn frames an unshown `El::cache` target stays warm before a periodic active soft trim drops it.
-#[cfg(not(target_arch = "wasm32"))]
 const RETAINED_TRIM_GRACE_FRAMES: u64 = 4;
 
 impl Layers {
@@ -50,6 +47,7 @@ impl Layers {
         self.retained.clear();
         self.tiled.clear();
         self.scroll_fade_blur.release_targets();
+        self.drop_shadow.release_targets();
         self.spare.clear();
         self.slabs.clear();
         self.hazards.clear();
@@ -96,12 +94,13 @@ impl Renderer {
         self.layers.blend_pipelines.clear();
         self.layers.affine = None;
         self.layers.mask = None;
-        self.layers.motion_blur = None; self.layers.scroll_fade_blur.pipelines = None;
+        self.layers.motion_blur = None; self.layers.scroll_fade_blur.pipelines = None; self.layers.drop_shadow.pipelines = None;
         if targets {
             self.layers.targets.clear();
             self.layers.retained.clear();
             self.layers.tiled.clear();
             self.layers.scroll_fade_blur.release_targets();
+            self.layers.drop_shadow.release_targets();
             self.layers.spare.clear();
             self.layers.slabs.clear();
         }
@@ -137,6 +136,7 @@ impl Renderer {
         self.layers.retained.clear();
         self.layers.tiled.clear();
         self.layers.scroll_fade_blur.clear_all();
+        self.layers.drop_shadow.clear_all();
         self.layers.spare.clear();
         self.layers.slabs.clear();
         self.layers.hazards.clear();
@@ -183,7 +183,15 @@ impl Renderer {
             pool("layer-spare", &mut l.spare.iter().map(Self::target_bytes)),
             pool("backdrops", &mut self.backdrops.iter().map(|b| texture_bytes(&b.texture))),
             pool("glyph-atlas", &mut std::iter::once(&self.atlas).chain(self.atlas_pages.iter().map(|p| &p.0)).map(texture_bytes)),
-            pool("image-pages", &mut self.images.iter().flatten().map(|p| texture_bytes(&p.0))),
+            {
+                let mut n = 0usize;
+                let mut bytes = 0u64;
+                self.for_each_unique_image_texture(|_, t| {
+                    n += 1;
+                    bytes += texture_bytes(t);
+                });
+                format!("image-pages {n} {bytes}\n")
+            },
             self.format_residency_pools(),
         ].concat();
         *POOLS.lock().unwrap_or_else(|e| e.into_inner()) = out;
@@ -301,7 +309,6 @@ impl Renderer {
         });
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn drop_inactive_backdrops(&mut self) {
         let blur = &mut self.backdrop_blur;
         self.backdrops.retain(|bd| {
@@ -316,7 +323,6 @@ impl Renderer {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn drop_cached_hit_scratches(&mut self) {
         for (index, slot) in self.layers.targets.iter_mut().enumerate() {
             if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Cached { .. }))
@@ -335,7 +341,6 @@ impl Renderer {
     /// and `BackdropBlur` persistent handles. With `all`, also drops active uncached layer targets,
     /// every image atlas texture, and glyph/instance scratch. Active on-screen cache targets stay
     /// resident and evicted cache nodes are removed from `resident`.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn give_back(&mut self, all: bool, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) -> bool {
         for t in self.layers.retained.drain(..) {
             if let Some((node, _)) = t.cache { resident.remove(&node); }
@@ -344,22 +349,45 @@ impl Renderer {
             resident.remove(&rt.key.node);
         }
         self.layers.trim_spare(0);
+        #[cfg(not(target_arch = "wasm32"))]
         let released_damage = if all {
             self.release_damage_retained()
         } else {
             self.trim_damage_idle()
         };
+        #[cfg(target_arch = "wasm32")]
+        let released_damage = if all {
+            let had_damage = self.retained_damage_residency().is_some();
+            self.release_damage_copy();
+            had_damage
+        } else {
+            false
+        };
         if all {
             for slot in &mut self.layers.targets {
-                if slot.as_ref().is_some_and(|t| t.cache.is_none()) { *slot = None; }
+                if slot.as_ref().is_some_and(|t| t.cache.is_none()) {
+                    *slot = None;
+                } else if let Some(t) = slot.as_mut()
+                    && !t.cached_images.is_empty()
+                {
+                    if let Some((node, _)) = t.cache.take() {
+                        resident.remove(&node);
+                    }
+                    *slot = None;
+                }
             }
+            let _ = self.layers.tiled.evict_image_backed_active(Some(resident));
             self.layers.scroll_fade_blur.release_targets();
+            self.layers.drop_shadow.release_targets();
             self.clear_images();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.cancel_lcd_build();
             self.uploads.give_back_rect();
             self.uploads.give_back_instances();
         } else {
             self.prune_images(images);
             self.uploads.shrink_idle();
+            #[cfg(not(target_arch = "wasm32"))]
             self.clear_damage_loop_units();
         }
         self.trim_layer_slabs();
@@ -385,7 +413,12 @@ impl Renderer {
             self.uploads.trim_oversized();
         }
         self.disarm_pose();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.reap_lcd_workers();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.reap_compact_glyph_workers();
         self.drop_shader_modules();
+        #[cfg(not(target_arch = "wasm32"))]
         self.release_pipeline_cache();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
@@ -407,14 +440,21 @@ impl Renderer {
 
     /// Drops retained `wgpu::ShaderModule` handles on this renderer, its lazy layer effect
     /// pipelines, and its device pipeline cache (keeping compiled `RenderPipeline`s and layouts
-    /// warm). On Windows DX12, clears `wgpu-hal`'s `shader_cache`. Apple Metal's
-    /// `builtin_native.metallib` stays warm across `trim_unused` and drops in `release_pipeline_cache`.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// warm). On Windows DX12, clears `wgpu-hal`'s `shader_cache`. Called at idle rest
+    /// (`give_back`), park (`clear_for_park`), or post-startup settle — never during active
+    /// `trim_unused`, so sustained rendering never re-enters synchronous shader compilation.
     pub fn drop_shader_modules(&mut self) {
         self.shader = None;
         if let Some(blur) = &mut self.backdrop_blur { blur.drop_shader_module(); }
         self.layers.drop_effect_shader_modules();
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
+            cache.drop_shader_modules();
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(device) = self.live_device_for_trim()
+            && let Some(cache) = crate::pipelines::cache::for_device(&device)
+        {
             cache.drop_shader_modules();
         }
         #[cfg(target_os = "windows")]
@@ -441,9 +481,8 @@ impl Renderer {
     /// expired `El::cache` textures, evicts spares older than [`SPARE_TRIM_GRACE_FRAMES`] and caps
     /// warm spares to [`WARM_SPARE_TARGETS`] / [`WARM_SPARE_BYTES`], expires stale retained damage
     /// after `ACTIVE_TRIM_RELEASE_FRAMES` non-partial frames, prunes emptied image atlas textures
-    /// and unused backdrops, trims staging chunks, demotes quiet UI upload shadows to compact block
-    /// hashes, and releases retained `ShaderModule`s and DX12 shader caches.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// and unused backdrops, trims staging chunks, and demotes quiet UI upload shadows to compact
+    /// block hashes while keeping `ShaderModule`s and DX12 shader caches warm until idle `give_back`.
     pub fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
         let stamp = self.layers.frame_stamp;
         self.layers.retained.retain(|t| {
@@ -463,6 +502,7 @@ impl Renderer {
         self.drop_cached_hit_scratches();
         let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
         self.layers.trim_spare_aged(stamp, SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_TARGETS, warm_spare_bytes(bpp));
+        #[cfg(not(target_arch = "wasm32"))]
         self.trim_damage_active();
         self.prune_images(images);
         self.trim_layer_slabs();
@@ -479,21 +519,28 @@ impl Renderer {
         self.shrink_idle_text_textures();
         self.disarm_pose();
         self.uploads.trim_oversized();
-        if self.uploads.trim_unused_shadow(rune_core::time::now()) { self.clear_damage_loop_units(); }
-        self.drop_shader_modules();
+        let demoted = self.uploads.trim_unused_shadow(rune_core::time::now());
+        #[cfg(not(target_arch = "wasm32"))]
+        if demoted {
+            self.clear_damage_loop_units();
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = demoted;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.reap_lcd_workers();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.reap_compact_glyph_workers();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
     }
 
     /// Frees the staging chunks kept for reuse (`window::rest`, out of sight only: the next
     /// frame's uploads would make new ones).
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn trim_uploads(&self) {
         self.uploads.trim();
     }
 
     /// Whether any recyclable oversized upload chunks are in flight on the GPU.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn has_oversized_uploads_in_flight(&self) -> bool {
         self.uploads.has_oversized_in_flight()
     }
@@ -554,6 +601,7 @@ impl Renderer {
             stats.bytes += Self::target_bytes(&rt.target);
         }
         self.layers.scroll_fade_blur.add_layer_stats(&mut stats);
+        self.layers.drop_shadow.add_layer_stats(&mut stats);
         stats
     }
 }

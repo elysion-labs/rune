@@ -13,9 +13,12 @@ use crate::render::instance::shader_consts;
 use crate::render::layers::is_scissor_clip;
 use crate::render::{Instance, Kind, NO_CLIP, corner_extent, unpack_u64_f32};
 
+mod patch;
 #[cfg(test)]
 #[path = "bin_tests.rs"]
 mod tests;
+
+pub(super) use patch::{MAX_PATCH_TILES, may_occlude_full_tile, pack_edit};
 
 pub(super) const TILE_W: u32 = 64;
 /// `Bins::within` for an instance that draws straight into the window.
@@ -234,7 +237,7 @@ fn plan_layers_inner(
             let blend_mode = i.layer_blend_mode();
             let additive_parent = parent.is_some_and(|p| plans[p].additive);
             let hole = if cache { [0.0; 4] } else { i.radii };
-            let flat = !cache && opacity == 1.0 && !additive && !additive_parent && blend_mode.is_normal() && i.fade[3] == 0
+            let flat = !cache && i.layer_fade_stops().is_none() && opacity == 1.0 && !additive && !additive_parent && blend_mode.is_normal() && i.fade[3] == 0
                 && is_scissor_clip(i.clip, i.fade) && hole[3] == 0.0;
             let turn = if hidden { None } else { quarter(i) };
             let free = turn.is_some() || parent_free;
@@ -695,13 +698,22 @@ pub(super) struct Solid {
 }
 
 impl Solid {
-    /// How far in from its top and bottom edges the span stops narrowing for the corners.
-    pub(super) fn bands(&self) -> (f32, f32) {
+    fn corner_reaches(&self) -> [f32; 4] {
         let [x0, y0, x1, y1] = self.edges;
         let m = ((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
-        let reach = |r: f32| if r < 0.0 { corner_extent(-(-r).min(m)) } else { r.min(m) };
-        let r = self.radii.map(reach);
+        self.radii.map(|r| if r < 0.0 { corner_extent(-(-r).min(m)) } else { r.min(m) })
+    }
+
+    /// How far in from its top and bottom edges the span stops narrowing for the corners.
+    pub(super) fn bands(&self) -> (f32, f32) {
+        let r = self.corner_reaches();
         (r[0].max(r[1]).max(self.inset), r[3].max(r[2]).max(self.inset))
+    }
+
+    /// How far in from its left and right edges the span stops narrowing for the corners.
+    pub(super) fn h_bands(&self) -> (f32, f32) {
+        let r = self.corner_reaches();
+        (r[0].max(r[3]).max(self.inset), r[1].max(r[2]).max(self.inset))
     }
 
     /// The pixel centres `[a, b]` on the row with centre `y` that lie at least `inset` inside the

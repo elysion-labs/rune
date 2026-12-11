@@ -215,7 +215,7 @@ impl Planner {
             if cache.is_none()
                 && layer.shader.is_none()
                 && layer.mask.is_none()
-                && layer.motion_blur.is_none()
+                && layer.motion_blur.is_none() && layer.drop_shadow.is_none()
                 && layer.opacity == 1.0
                 && layer.blend == Blend::SourceOver
                 && layer.blend_mode.is_normal()
@@ -583,8 +583,8 @@ mod tests {
             shader: None,
             mask: None,
             motion_blur: None,
-            motion_blur_reach: [0.0; 2],
-            scroll_fade_blur: None,
+            motion_blur_reach: [0.0; 2], drop_shadow: None, drop_shadow_reach: [0.0; 4],
+            scroll_fade_blur: None, fade_stops: None,
             support: 0.0,
             cache: None,
             cached_hit: false,

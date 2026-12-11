@@ -38,10 +38,20 @@ enum Found {
 }
 
 impl TextSystem {
-    /// Whether moving text draws from its outlines: in a mode drawn from them, unless the
-    /// renderer has said it can't.
-    pub(crate) fn draws_outlines(&self) -> bool {
-        self.smoothing.look().is_some() && self.atlas.outlines.support() != outline::Support::Unavailable
+    /// Whether moving text draws from its outlines: in a mode drawn from them, when the active
+    /// renderer can evaluate per-pixel outlines (`Support::Untried` or `Support::Drawn`).
+    #[doc(hidden)]
+    pub fn draws_outlines(&self) -> bool {
+        self.smoothing.look().is_some() && self.atlas.outlines.support().draws_outlines()
+    }
+
+    /// Keeps `node` in `RasterPath::Moving` for this frame when `PaintKeep` reuses its
+    /// outline-glyph instances without re-running [`Self::begin_text`].
+    #[doc(hidden)]
+    pub fn keep_outline_moving(&mut self, node: u64) {
+        if self.draws_outlines() {
+            self.paths.keep_moving(node);
+        }
     }
 
     /// Whether pens sit on quarter pixels (Skia's) rather than CoreGraphics' steps.
@@ -145,7 +155,11 @@ impl TextSystem {
     }
 
     /// [`Self::push_glyph`] from the glyph's outline, on the pen its atlas mask would sit at.
-    /// None for a glyph outlines can't draw, which takes the atlas.
+    /// While translating (`self.glide != [0.0, 0.0]`), shifts both `o.pen` and the quad `rect`
+    /// continuously by exact unquantized `f32` `self.glide` (bypassing `GLIDE_PHASES` quarter-
+    /// pixel quantization) so Windfoil evaluates exact analytic coverage (`outline.wgsl`) and
+    /// stays translation-invariant across frames. None for a glyph outlines can't draw, which
+    /// takes the atlas.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_outline(&mut self, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Option<Placed> {
         let ppem = face.size * k;
@@ -155,15 +169,25 @@ impl TextSystem {
             Found::Elsewhere => return None,
         };
         let quarters = self.quarter_pens();
-        let ([fx, fy], [subpx, subpy]) = glyph_emit::place(at, ppem, self.glide, quarters);
+        let (rx, r_subpx) = if quarters { windows::glyph_x(at[0]) } else { coretext_match::glyph_x(at[0], ppem) };
         let (radius, hint, _) = self.outline_look(face, coords, ppem, ink, tt_hinted);
-        let (phase_x, nudge) = pen_phase(self.whole_pens(tt_hinted), subpx);
-        let shift_y = subpy as f32 / GLIDE_PHASES as f32;
+        let (phase_x, nudge) = pen_phase(self.whole_pens(tt_hinted), r_subpx);
         let mut o = Outline { pen: [phase_x, 0.0], scale: ppem / g.upem, zoom: 1.0, record: g.record, hint, radius, coverage: self.coverage_fn() };
-        // The quad of the atlas mask it lands on, so nothing that reads quads sees it change.
+        // The quad of the atlas mask it lands on, shifted continuously by `self.glide` while
+        // translating so `rect` and `pen` stay exact and translation-invariant across frames.
         let [left, top, w, h] = mask_box(&o, g.bbox);
-        o.pen = [fx + nudge + phase_x, fy + shift_y];
-        out.push(GlyphQuad { rect: [fx + nudge + left, fy + top, w, h], uv: [0.0; 2], ink, byte, color: 0, outline: Some(o), lcd: false });
+        let base_x = rx + nudge;
+        let base_y = at[1].round();
+        o.pen = [base_x + phase_x + self.glide[0], base_y + self.glide[1]];
+        out.push(GlyphQuad {
+            rect: [base_x + left + self.glide[0], base_y + top + self.glide[1], w, h],
+            uv: [0.0; 2],
+            ink,
+            byte,
+            color: 0,
+            outline: Some(o),
+            lcd: false,
+        });
         Some(Placed::Other)
     }
 
@@ -190,20 +214,27 @@ impl TextSystem {
         let lcd = self.smoothing.lcd();
         let bgr = lcd && self.subpixel_order().is_bgr();
         let (texels, fill) = if lcd {
-            (3, Fill { pen: [fill.pen[0] * 3.0, fill.pen[1]], coverage: 3, ..fill })
+            let coverage = if bgr {
+                crate::atlas::fill::COVERAGE_LCD_BGR
+            } else {
+                crate::atlas::fill::COVERAGE_LCD_RGB
+            };
+            (3, Fill { pen: [fill.pen[0] * 3.0, fill.pen[1]], coverage, ..fill })
         } else {
             (1, fill)
         };
-        if self.atlas.outlines.support() == outline::Support::Drawn && !bgr {
-            // A subpixel mask is three texels a pixel, each one subpixel's box (coverage 3).
+        let support = self.atlas.outlines.support();
+        if support == outline::Support::MasksOnly || (support.queues_fills() && !bgr) {
+            // A subpixel mask is three texels a pixel, each one subpixel's box (coverage 3 RGB;
+            // coverage 5 BGR under CPU `MasksOnly` so parallel `fill_masks` swaps R/B off-thread).
             return Some(match self.atlas.reserve(key, w as u32 * texels, h as u32, (left + nudge) as i32, -top as i32, fill) {
                 Some(mask) => Rasterized::Placed(mask),
                 None => Rasterized::Unplaced,
             });
         }
-        // The CPU has Windfoil's box coverage only: a Slug mask filled here is Windfoil's. BGR
-        // subpixel masks also fill here so their outer R/B subpixel coverages are swapped before
-        // upload while keeping the shared GPU/CPU `lcd_mask` shader unchanged.
+        // The CPU has Windfoil's box coverage only: a Slug mask filled here is Windfoil's. Under
+        // GPU `Support::Drawn`, BGR subpixel masks fill here (`COVERAGE_LCD_BGR` swaps R/B inside
+        // `outline::fill_mask`) so the shared GPU/CPU `lcd_mask` shader stays unchanged.
         let raw_w = w as u32 * texels;
         let mut coverage = Vec::with_capacity((raw_w * h as u32) as usize);
         if self.atlas.outlines.has_cpu_record(fill.record, fill.hint) {
@@ -214,9 +245,6 @@ impl TextSystem {
             outline::fill_mask(&local_store, &local_fill, [0, 0], raw_w, h as u32, &mut coverage);
         } else {
             return None;
-        }
-        if bgr {
-            crate::raster::subpixel::swap_lcd_bgr(&mut coverage);
         }
         Some(match self.atlas.put(raw_w, h as u32, &coverage, (left + nudge) as i32, -top as i32) {
             Some(mask) => {
@@ -638,7 +666,11 @@ fn reconstruct_gpu_mask_inner(
     };
     if lcd {
         fill.pen[0] *= 3.0;
-        fill.coverage = 3;
+        fill.coverage = if key.apple() & crate::atlas::glyph_emit::SUBPIXEL_BGR_KEY != 0 {
+            crate::atlas::fill::COVERAGE_LCD_BGR
+        } else {
+            crate::atlas::fill::COVERAGE_LCD_RGB
+        };
     }
     scratch.bytes.clear();
     scratch.bytes.reserve(need);

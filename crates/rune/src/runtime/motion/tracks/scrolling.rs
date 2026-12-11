@@ -302,15 +302,17 @@ impl RuntimeCore {
             if handled_stop {
                 self.step_pinned_with_stop(i, laid, was_direct);
             }
+            let stack_growing = laid.is_some() && self.viewport_growing(i);
             let Some(st) = self.scroll.scrolls.get_mut(&id) else {
                 continue;
             };
+            let mut hand_frame = false;
             match st.mode {
                 ScrollMode::Pinned(_) if sp.stick_bottom && !handled_stop => {
                     let before = st.offset;
                     // A reader stuck on a shrinking stack's end doesn't rise with its rows' last fraction.
                     st.offset = st
-                        .collapse_tail_end(laid)
+                        .collapse_tail_end(laid, stack_growing)
                         .map_or(st.max, |end| st.max.min(end));
                     note_offset_source(st, before, crate::ScrollSource::Programmatic);
                 }
@@ -330,7 +332,7 @@ impl RuntimeCore {
                     };
                     note_offset_source(st, before, source);
                     if track_hand && snap_hand && dt > 0.0 && (st.offset - before).abs() > 1e-6 {
-                        st.hand_moved(now);
+                        hand_frame = true;
                     }
                 }
                 ScrollMode::Momentum { v, .. } if v.abs() > 1.0 => {
@@ -348,7 +350,7 @@ impl RuntimeCore {
                     };
                     note_offset_source(st, before, crate::ScrollSource::Momentum);
                     if track_hand && dt > 0.0 && (st.offset.clamp(0.0, st.max) - before).abs() > 1e-6 {
-                        st.hand_moved(now);
+                        hand_frame = true;
                     }
                     moving = true;
                 }
@@ -369,10 +371,18 @@ impl RuntimeCore {
                     } else {
                         curve.advance(f64::from(dt), catch_up);
                     }
-                    // On whole device pixels, as Chromium's scroll offsets are: everything inside
-                    // moves by the same whole pixels each frame and draws as it did, rather than
-                    // landing at a new fraction of a pixel every frame.
-                    st.offset = scroll_wheel::on_grid_or_end(curve.value(), st.max, scale);
+                    // Keep `st.offset` continuous `f64` during active wheel glide so high-refresh
+                    // scrolling glides smoothly sub-pixel via `RigidGlide`; snap to the device
+                    // pixel grid (or exact end) on landing.
+                    let raw = curve.value().clamp(0.0, st.max);
+                    let at_end = sp.stick_bottom && curve.ends_at_end() && (st.max - raw) * scale <= 1.0 / 64.0;
+                    st.offset = if at_end {
+                        st.max
+                    } else if curve.done() {
+                        scroll_wheel::on_grid_or_end(raw, st.max, scale)
+                    } else {
+                        raw
+                    };
                     curve.applied(st.offset);
                     // The hand moved it: the app hears a wheel's ease as the wheel.
                     st.moved();
@@ -381,7 +391,7 @@ impl RuntimeCore {
                     // the end growing under it restarts its segment every frame a reply grows.
                     let pins = sp.stick_bottom && curve.ends_at_end() && st.offset == st.max;
                     if track_hand && dt > 0.0 && ((st.offset - before).abs() > 1e-6 || !(curve.done() || pins)) {
-                        st.hand_moved(now);
+                        hand_frame = true;
                     }
                     if curve.done() || pins {
                         st.land(sp.stick_bottom);
@@ -429,6 +439,9 @@ impl RuntimeCore {
                 self.disarm_stop_if_past(i);
             } else if !now_pinned {
                 self.sync_stop_state(i, sp.stick_bottom);
+            }
+            if hand_frame {
+                self.note_hand_scroll_frame(id, now);
             }
             if sp.stick_bottom && axes.y() && let Some(slack_dt) = slack_dt {
                 moving |= self.step_slack(i, slack_dt);
