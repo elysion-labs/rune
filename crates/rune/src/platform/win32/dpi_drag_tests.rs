@@ -261,3 +261,37 @@ fn scheduled_interval_clamps_past_and_huge_deadlines_and_destroy_disarms() {
     assert_eq!(state, ModalTickState::Outside { demand: ModalDemand::Idle });
     assert!(collect(step_modal_tick(&mut state, ModalTickEvent::Destroy)).is_empty());
 }
+
+fn entry(hwnd: usize, demand: ModalDemand) -> super::ModalEntry {
+    super::ModalEntry { hwnd, state: ModalTickState::Outside { demand }, sizing: false }
+}
+
+#[test]
+fn moving_one_window_arms_the_timer_of_another_animating_window() {
+    let now = crate::time::now();
+    let mut entries = [entry(1, ModalDemand::Idle), entry(2, ModalDemand::Continuous)];
+    let effects = super::step_modal_entries(&mut entries, 1, ModalTickEvent::EnterSizeMove { now });
+    let armed: Vec<_> = effects.into_iter().map(|(hwnd, e)| (hwnd, collect(e))).collect();
+    assert_eq!(
+        armed,
+        vec![(1, vec![]), (2, vec![ModalTickEffect::ArmTimer { interval_ms: MODAL_TICK_INTERVAL_MS }])],
+    );
+}
+
+#[test]
+fn only_the_moved_window_counts_as_sizing() {
+    let now = crate::time::now();
+    let mut entries = [entry(1, ModalDemand::Idle), entry(2, ModalDemand::Continuous)];
+    super::step_modal_entries(&mut entries, 1, ModalTickEvent::EnterSizeMove { now });
+    assert_eq!(entries.map(|e| e.sizing), [true, false]);
+}
+
+#[test]
+fn leaving_the_move_loop_disarms_every_window() {
+    let now = crate::time::now();
+    let mut entries = [entry(1, ModalDemand::Idle), entry(2, ModalDemand::Continuous)];
+    super::step_modal_entries(&mut entries, 1, ModalTickEvent::EnterSizeMove { now });
+    let effects = super::step_modal_entries(&mut entries, 1, ModalTickEvent::ExitSizeMove);
+    let disarmed: Vec<_> = effects.into_iter().map(|(hwnd, e)| (hwnd, collect(e))).collect();
+    assert_eq!(disarmed, vec![(1, vec![]), (2, vec![ModalTickEffect::DisarmTimer])]);
+}

@@ -24,11 +24,14 @@ impl RuntimeCore {
             .map(|(_, n)| n.path.to_string()).collect()
     }
 
-    /// Whether a drawn node's loop runs (a spinner or animated SVG icon): what a window shows
-    /// would fall behind it while the window draws nothing.
+    /// Whether a drawn node's loop runs (a spinner or animated SVG icon) or a native surface
+    /// shows (a video an app streams in): what a window shows would fall behind it while the
+    /// window draws nothing. A covered window looks again only while this holds
+    /// (`window::win32::look`), so a video covered once would stay frozen after it shows again.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn loops_shown(&self) -> bool {
-        (!self.reduced_motion && self.paint.animated_icons_shown())
+        !self.surfaces.is_empty()
+            || (!self.reduced_motion && self.paint.animated_icons_shown())
             || self.paint.shader_clocks_active()
             || self.edit.caret_blink.is_pulsing()
             || (!self.reduced_motion && self.tree.nodes.iter().enumerate().any(|(i, n)| n.looping.is_some() && self.paint.was_seen(i, false) && self.motion.loop_active(n.id, self.scene.store().node_time(n.id))))
@@ -447,3 +450,7 @@ impl RuntimeCore {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "motion_tests.rs"]
+mod tests;

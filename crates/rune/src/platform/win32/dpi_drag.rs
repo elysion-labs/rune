@@ -97,7 +97,9 @@ impl Default for ModalTickState {
 }
 
 impl ModalTickState {
-    /// Whether this window is currently inside `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`.
+    /// Whether this window's timer is in the modal loop's mode. Every window on the thread is
+    /// while any one of them is moved; `ModalEntry::sizing` says which one the user moves.
+    #[cfg(test)]
     pub(crate) const fn in_size_move(self) -> bool {
         matches!(self, Self::InLoopIdle | Self::InLoopArmed { .. })
     }
@@ -282,6 +284,10 @@ pub(crate) use crate::window::Win32ResizeSyncSignal as ResizeSyncSignal;
 struct ModalEntry {
     hwnd: usize,
     state: ModalTickState,
+    /// The user is moving or sizing this window itself (`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE` on
+    /// its own HWND). `state` alone can't say so: every window on the thread enters the loop's
+    /// timer mode while any one of them is moved (`step_thread_modal`).
+    sizing: bool,
 }
 
 struct SyncEntry {
@@ -317,11 +323,50 @@ fn step_hwnd_modal(hwnd: HWND, event: ModalTickEvent) -> Effects<ModalTickEffect
             let mut state = ModalTickState::default();
             let effects = step_modal_tick(&mut state, event);
             if !matches!(event, ModalTickEvent::Destroy) {
-                list.push(ModalEntry { hwnd: key, state });
+                list.push(ModalEntry { hwnd: key, state, sizing: false });
             }
             effects
         }
     })
+}
+
+/// Feeds a modal loop edge on `hwnd` (`EnterSizeMove` or `ExitSizeMove`) to every subclassed
+/// window on this thread, and applies each window's effects.
+///
+/// Windows' modal size-move loop runs on the thread, not the window: while it runs, winit's
+/// `about_to_wait` runs for none of the thread's windows, so a window that isn't the one moved
+/// parks in `Redraw::Wants` too and stops drawing (a video in another window freezes until the
+/// pointer is released). Each window arms its own `WM_TIMER` from its own demand.
+fn step_thread_modal(hwnd: HWND, event: ModalTickEvent) {
+    let effects = MODAL.with(|list| {
+        let mut list = list.borrow_mut();
+        let key = hwnd.addr();
+        if !list.iter().any(|e| e.hwnd == key) {
+            list.push(ModalEntry { hwnd: key, state: ModalTickState::default(), sizing: false });
+        }
+        step_modal_entries(&mut list, key, event)
+    });
+    for (key, effects) in effects {
+        apply_modal_effects(std::ptr::without_provenance_mut(key), effects);
+    }
+}
+
+/// Pure part of [`step_thread_modal`]: steps every entry, marks `mover` as the window being
+/// moved or sized, and returns each window's effects. The modal loop is live while any window
+/// is sizing, so an edge that leaves another window still sizing leaves the others armed.
+fn step_modal_entries(
+    entries: &mut [ModalEntry],
+    mover: usize,
+    event: ModalTickEvent,
+) -> Vec<(usize, Effects<ModalTickEffect>)> {
+    let entering = matches!(event, ModalTickEvent::EnterSizeMove { .. });
+    for entry in entries.iter_mut().filter(|e| e.hwnd == mover) {
+        entry.sizing = entering;
+    }
+    if !entering && entries.iter().any(|e| e.sizing) {
+        return Vec::new();
+    }
+    entries.iter_mut().map(|entry| (entry.hwnd, step_modal_tick(&mut entry.state, event))).collect()
 }
 
 fn apply_modal_effects(hwnd: HWND, effects: Effects<ModalTickEffect>) {
@@ -354,7 +399,7 @@ pub(crate) fn follow_suggested_rect(window: &winit::window::Window) {
     MODAL.with(|list| {
         let mut list = list.borrow_mut();
         if !list.iter().any(|e| e.hwnd == key) {
-            list.push(ModalEntry { hwnd: key, state: ModalTickState::default() });
+            list.push(ModalEntry { hwnd: key, state: ModalTickState::default(), sizing: false });
         }
     });
     // SAFETY: the subclass reads no data, and goes at WM_NCDESTROY.
@@ -463,7 +508,7 @@ pub(crate) fn in_size_move(window: &winit::window::Window) -> bool {
 
 fn moving(hwnd: HWND) -> bool {
     let key = hwnd.addr();
-    MODAL.with(|list| list.borrow().iter().any(|e| e.hwnd == key && e.state.in_size_move()))
+    MODAL.with(|list| list.borrow().iter().any(|e| e.hwnd == key && e.sizing))
 }
 
 unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
@@ -500,13 +545,12 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
             return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
         }
         WM_ENTERSIZEMOVE => {
-            let effects = step_hwnd_modal(hwnd, ModalTickEvent::EnterSizeMove { now: crate::time::now() });
+            step_thread_modal(hwnd, ModalTickEvent::EnterSizeMove { now: crate::time::now() });
             let wake = SYNC.with(|list| {
                 list.borrow_mut().iter_mut().find(|e| e.hwnd == key).and_then(|entry| {
                     entry.flags.on_enter_size_move().then(|| entry.wake.clone())
                 })
             });
-            apply_modal_effects(hwnd, effects);
             if let Some(wake) = wake
                 && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err()
             {
@@ -514,14 +558,13 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
             }
         }
         WM_EXITSIZEMOVE => {
-            let effects = step_hwnd_modal(hwnd, ModalTickEvent::ExitSizeMove);
+            step_thread_modal(hwnd, ModalTickEvent::ExitSizeMove);
             let wake = SYNC.with(|list| {
                 list.borrow_mut().iter_mut().find(|e| e.hwnd == key).map(|entry| {
                     entry.flags.on_exit_size_move();
                     entry.wake.clone()
                 })
             });
-            apply_modal_effects(hwnd, effects);
             if let Some(wake) = wake
                 && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err()
             {
